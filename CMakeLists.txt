@@ -14,7 +14,7 @@ endif()
 
 set(APP_TITLE   "Zuma Deluxe" CACHE STRING "Title shown in the Homebrew Menu")
 set(APP_AUTHOR  "Sebastian" CACHE STRING "Author shown in the Homebrew Menu")
-set(APP_VERSION "1.0.0" CACHE STRING "Version shown in the Homebrew Menu")
+set(APP_VERSION "1.1.0" CACHE STRING "Version shown in the Homebrew Menu")
 set(APP_ICON "${PROJECT_SOURCE_DIR}/icon.jpg" CACHE FILEPATH "256x256 JPEG icon shown in the Homebrew Menu")
 
 # --- libopenmpt (needed for the game's MO3 music) ---------------------------
