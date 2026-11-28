@@ -34,6 +34,7 @@
 #include "graphics/Graphics.h"
 #include "graphics/MemoryImage.h"
 #include "SexyAppBase.h"
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -273,6 +274,159 @@ static void MakeOrthoMatrix(float l, float r, float b, float t, float n, float f
 	m[4]  = 0;                m[5]  = 2.0f / (t - b);   m[6]  = 0;                 m[7]  = 0;
 	m[8]  = 0;                m[9]  = 0;                 m[10] = -2.0f / (f - n);   m[11] = 0;
 	m[12] = -(r+l)/(r-l);    m[13] = -(t+b)/(t-b);     m[14] = -(f+n)/(f-n);      m[15] = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Widescreen side fill
+//
+// The game is 4:3. On a 16:9 screen, instead of black bars at the sides, the
+// game is drawn into an offscreen texture at its on-screen size and, every
+// frame, the screen gets a blurred, darkened and zoomed copy of the picture
+// behind the sharp one. The blur is a cheap down/up-sampling chain.
+// ---------------------------------------------------------------------------
+#ifdef __SWITCH__
+static constexpr bool kFillSideBars = true;
+#else
+static constexpr bool kFillSideBars = false;
+#endif
+
+struct RenderTarget
+{
+	GLuint fbo = 0;
+	GLuint tex = 0;
+	int w = 0;
+	int h = 0;
+};
+
+static constexpr int kBlurLevels = 5;
+static RenderTarget gScene;               // the game picture, at presentation size
+static RenderTarget gBlur[kBlurLevels];   // 1/4 .. 1/64 of it
+static int gScreenW = 0, gScreenH = 0;    // whole drawable
+static Rect gSceneRect;                   // where the game sits on screen (top-left origin)
+
+static void DestroyTarget(RenderTarget &t)
+{
+	if (t.fbo) glDeleteFramebuffers(1, &t.fbo);
+	if (t.tex) glDeleteTextures(1, &t.tex);
+	t = RenderTarget();
+}
+
+static bool CreateTarget(RenderTarget &t, int w, int h)
+{
+	if (t.fbo && t.w == w && t.h == h)
+		return true;
+	DestroyTarget(t);
+
+	glGenTextures(1, &t.tex);
+	glBindTexture(GL_TEXTURE_2D, t.tex);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+	glGenFramebuffers(1, &t.fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
+	bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	if (!ok)
+	{
+		DestroyTarget(t);
+		return false;
+	}
+	t.w = w;
+	t.h = h;
+	return true;
+}
+
+static void DestroySideFill()
+{
+	DestroyTarget(gScene);
+	for (auto &t : gBlur)
+		DestroyTarget(t);
+}
+
+// Draws a whole texture over [x0,x1]x[y0,y1] of the bound target, in a unit
+// space with the origin at the bottom-left (the same as GL textures, so a
+// render target is copied without flipping).
+static void DrawTextureQuad(GLuint tex, float x0, float y0, float x1, float y1,
+							uint32_t color, bool linear)
+{
+	glActiveTexture(GL_TEXTURE0);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	int f = linear ? GL_LINEAR : GL_NEAREST;
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+	static constexpr float kWholeTexture[4] = { 0.f, 0.f, 1.f, 1.f };
+	glUniform4fv(gUfUvBounds, 1, kWholeTexture);
+	glUniform1i(gUfUseTexture, 1);
+
+	const GLVertex quad[4] = {
+		{ x0, y0, 0, color, 0, 0 },
+		{ x1, y0, 0, color, 1, 0 },
+		{ x1, y1, 0, color, 1, 1 },
+		{ x0, y1, 0, color, 0, 1 },
+	};
+	GfxBegin(GL_TRIANGLE_FAN);
+	GfxAddVertices(quad, 4);
+	GfxEnd();
+}
+
+static void BindTarget(const RenderTarget &t)
+{
+	glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+	glViewport(0, 0, t.w, t.h);
+}
+
+// Puts the frame on screen: blurred background, then the sharp game picture.
+static void ComposeSideFill(int theGameWidth, int theGameHeight)
+{
+	GfxEnd();
+	glDisable(GL_BLEND);
+
+	float unit[16];
+	MakeOrthoMatrix(0, 1, 0, 1, -10, 10, unit);
+	glUniformMatrix4fv(gUfViewProjMtx, 1, GL_FALSE, unit);
+
+	const uint32_t white = Color(255, 255, 255).ToGLColor();
+
+	// Down the chain...
+	const RenderTarget *src = &gScene;
+	for (int i = 0; i < kBlurLevels; i++)
+	{
+		BindTarget(gBlur[i]);
+		DrawTextureQuad(src->tex, 0, 0, 1, 1, white, true);
+		src = &gBlur[i];
+	}
+	// ...and back up two levels, which smooths out the blockiness.
+	for (int i = kBlurLevels - 2; i >= 1; i--)
+	{
+		BindTarget(gBlur[i]);
+		DrawTextureQuad(gBlur[i + 1].tex, 0, 0, 1, 1, white, true);
+	}
+
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glViewport(0, 0, gScreenW, gScreenH);
+	glClear(GL_COLOR_BUFFER_BIT);
+
+	// Background: the blurred picture zoomed to cover the whole screen,
+	// keeping its 4:3 shape (the top and bottom fall off screen).
+	float bgH = (float)gScreenW * theGameHeight / theGameWidth / gScreenH;
+	float bgY = (1.0f - bgH) / 2.0f;
+	DrawTextureQuad(gBlur[1].tex, 0, bgY, 1, bgY + bgH, Color(96, 96, 96).ToGLColor(), true);
+
+	// The game itself, pixel for pixel.
+	float x0 = (float)gSceneRect.mX / gScreenW;
+	float x1 = (float)(gSceneRect.mX + gSceneRect.mWidth) / gScreenW;
+	float y0 = 1.0f - (float)(gSceneRect.mY + gSceneRect.mHeight) / gScreenH;
+	float y1 = 1.0f - (float)gSceneRect.mY / gScreenH;
+	DrawTextureQuad(gScene.tex, x0, y0, x1, y1, white, false);
+
+	float ortho[16];
+	MakeOrthoMatrix(0, (float)theGameWidth, (float)theGameHeight, 0, -10, 10, ortho);
+	glUniformMatrix4fv(gUfViewProjMtx, 1, GL_FALSE, ortho);
+	glEnable(GL_BLEND);
 }
 
 static void CopyImageToTexture8888(MemoryImage *img, int offx, int offy,
@@ -1144,8 +1298,31 @@ void GLInterface::UpdateViewport()
 		vy = (height - vh) / 2;
 	}
 
-	glViewport(vx, vy, vw, vh);
 	mPresentationRect = Rect(vx, vy, vw, vh);
+	gScreenW = width;
+	gScreenH = height;
+	gSceneRect = mPresentationRect;
+
+	// Bars at the sides: draw the game offscreen and fill them (see
+	// ComposeSideFill). Anything else, or if the GPU refuses: plain letterbox.
+	bool fill = kFillSideBars && vw < width && CreateTarget(gScene, vw, vh);
+	for (int i = 0; fill && i < kBlurLevels; i++)
+	{
+		int div = 4 << i;
+		fill = CreateTarget(gBlur[i], std::max(1, vw / div), std::max(1, vh / div));
+	}
+
+	if (fill)
+	{
+		BindTarget(gScene);
+		glClear(GL_COLOR_BUFFER_BIT);
+	}
+	else
+	{
+		DestroySideFill();
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		glViewport(vx, vy, vw, vh);
+	}
 }
 
 int GLInterface::Init(bool IsWindowed)
@@ -1258,9 +1435,13 @@ bool GLInterface::PreDraw()
 
 void GLInterface::Flush()
 {
+	if (gScene.fbo)
+		ComposeSideFill(mWidth, mHeight);
 	gNumVertices = 0;
 #ifdef __SWITCH__
 	eglSwapBuffers(mApp->mWindow, mApp->mSurface);
+	if (gScene.fbo)
+		BindTarget(gScene);
 #else
 	SDL_GL_SwapWindow((SDL_Window*)mApp->mWindow);
 #endif
@@ -1317,7 +1498,7 @@ bool GLInterface::RecoverBits(MemoryImage* theImage)
 
 			if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
 			{
-				glBindFramebuffer(GL_FRAMEBUFFER, 0);
+				glBindFramebuffer(GL_FRAMEBUFFER, gScene.fbo);
 				glDeleteFramebuffers(1, &fbo);
 				return false;
 			}
@@ -1325,7 +1506,7 @@ bool GLInterface::RecoverBits(MemoryImage* theImage)
 			std::vector<uint32_t> buf(w * h);
 			glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf.data());
 
-			glBindFramebuffer(GL_FRAMEBUFFER, 0);
+			glBindFramebuffer(GL_FRAMEBUFFER, gScene.fbo);
 			glDeleteFramebuffers(1, &fbo);
 
 			uint32_t* dst = theImage->GetBits() + offy * theImage->GetWidth() + offx;

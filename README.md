@@ -13,6 +13,8 @@ Port nativo de **Zuma Deluxe** (PopCap, 2003) para **Nintendo Switch** (homebrew
   estaba desactivada).
 - 🎮 **Mando y modo dock**: se puede jugar con Joy-Con o Pro Controller en la TV.
 - 👆 **Pantalla táctil** en modo portátil.
+- 🖥️ **Pantalla 16:9 sin bandas negras**: el juego (4:3) se muestra centrado y los lados se
+  rellenan con una versión difuminada de la propia imagen.
 
 ## Controles
 
