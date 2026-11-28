@@ -1,0 +1,18 @@
+# Build output
+/build/
+/build-*/
+*.nro
+*.nacp
+*.elf
+
+# Dependencies built by scripts/build-libopenmpt.sh
+/deps/
+
+# Game data (never commit it: it comes from your own copy of the game)
+/data/
+/fonts/
+/images/
+/levels/
+/music/
+/properties/
+/sounds/
